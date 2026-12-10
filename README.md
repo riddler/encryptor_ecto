@@ -34,7 +34,7 @@ layer falls is in the
 ```elixir
 def deps do
   [
-    {:encryptor_ecto, "~> 0.10.0"}
+    {:encryptor_ecto, "~> 0.11.0"}
   ]
 end
 ```

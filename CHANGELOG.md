@@ -6,9 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Entries for unreleased work are not written here directly. Each issue drops a
-fragment in [`changelog.d/`](https://github.com/riddler/encryptor_ecto/blob/v0.10.0/changelog.d/README.md); the fragments are assembled
+fragment in [`changelog.d/`](https://github.com/riddler/encryptor_ecto/blob/v0.11.0/changelog.d/README.md); the fragments are assembled
 into a version section at release. See that README for the format and for when a
 change warrants an entry at all.
+
+## [0.11.0] - 2026-12-10
+
+### Changed
+
+- The vault pin moves from `encryptor == 0.9.0` to `encryptor == 0.10.0`, so a host resolves `encryptor` 0.10.0 through this package.
+- `Encryptor.Ecto.KeyStore` passes `Encryptor.Provider.GcpKms`'s new `unwrap_cache:` option through `:gcp_kms` like the rest of the provider's options, so a host that names the cache and starts its process gets at most one Cloud KMS `Decrypt` per scope key version per `max_age` per node while the entry stays cached (an eviction at `max_entries` or a re-wrapped row adds more), while the key table is still read on every call; with the option absent nothing changes.
+- `Encryptor.Ecto.KeyStore`'s documentation no longer says the vault's materials cache collapses provider round trips, names the provider's unwrap cache as the one cache on this path, and says how to clear a shredded scope's entries from it.
+
+### Fixed
+
+- An `Encryptor.Ecto.Migrator` pass over a field whose schema declares it with the plan's `to:` module and pins `table:` or `column:` at the field now writes under that pinned table and column, so the schema reads every row the pass wrote; before, the pass wrote under the table and column derived from the schema and the field, and the schema refused those rows with `Encryptor.Ecto.DecryptError`. A field with no pin, or pinned only at the type's `use`, is rewritten exactly as before.
+- `Encryptor.Ecto.Migrator.verify/2` and a `mode: :dry_run` pass judge such a field's rows by the same pinned declaration, so after upgrading, rows an earlier pass wrote under the derived names are reported as not in the target state rather than as complete; a new pass rewrites them when its `from:` side reads them, which is a declaration with the same `use` options and no pin at the field, as a module of its own named `from:` (the two-declaration form `Encryptor.Ecto.Migration` describes).
+- The same holds for a plan's `from:` side when the schema declares the source column with the `from:` module: the pass reads that column through the field's own params, and at plan compile `Encryptor.Ecto.Migrator.Source.vault_backed?/2` and the `legacy:` check read the same params, so a vault-backed `from:` whose `init/1` needs more than the schema and the field now answers `true` there and its field may stay silent about `source_authenticated:` where the plan was refused before. The same holds for a host's own `Ecto.ParameterizedType` named `to:` that the schema declares, which now receives the field's own params untouched instead of an `init/1` call with the schema and the field alone.
+- A `mode: :write` pass logs one warning line at its start for each field whose target column the schema does not declare with the plan's `to:` module, naming the schema and the column; such a field is still rewritten under the `to:` module's own declaration, as before.
 
 ## [0.10.0] - 2026-10-20
 
