@@ -216,8 +216,15 @@ defmodule Encryptor.Ecto.Migrator.Source do
     _exception -> nil
   end
 
+  @doc false
+  # ADR-0002's Amendment of 2026-12-10, rule 1, in one place: a field's own
+  # frozen params when `schema` declares `field` with `module`, pins written
+  # at the field included, and `:error` otherwise - another module, no such
+  # field, or no schema at all. `Encryptor.Ecto.Migrator` reads both sides'
+  # run-time params through it, and `Encryptor.Ecto.Migration` the plan's
+  # compile-time check, so every reading of a side comes from one declaration.
   @spec declared_params(module() | nil, atom() | nil, module()) :: {:ok, term()} | :error
-  defp declared_params(schema, field, module) when is_atom(schema) and is_atom(field) do
+  def declared_params(schema, field, module) when is_atom(schema) and is_atom(field) do
     with true <- Code.ensure_loaded?(schema) and function_exported?(schema, :__schema__, 2),
          {:parameterized, {^module, params}} <- schema.__schema__(:type, field) do
       {:ok, params}
@@ -226,7 +233,7 @@ defmodule Encryptor.Ecto.Migrator.Source do
     end
   end
 
-  defp declared_params(_schema, _field, _module), do: :error
+  def declared_params(_schema, _field, _module), do: :error
 
   @our_params [:vault, :scope, :context, :table, :column, :legacy]
 

@@ -606,7 +606,7 @@ defmodule Encryptor.Ecto.Migrator do
   # in-place edit, which is a module of its own the schema no longer names.
   @spec source_params(module(), Plan.rewrite(), atom()) :: map() | nil
   defp source_params(from, rewrite, column) do
-    case declared_params(rewrite.schema, column, from) do
+    case Source.declared_params(rewrite.schema, column, from) do
       {:ok, params} ->
         ours_or_nil(params, rewrite)
 
@@ -693,7 +693,7 @@ defmodule Encryptor.Ecto.Migrator do
   @spec target_params(module(), Plan.rewrite(), atom()) :: term()
   defp target_params(to, rewrite, target_column) do
     params =
-      case declared_params(rewrite.schema, target_column, to) do
+      case Source.declared_params(rewrite.schema, target_column, to) do
         {:ok, params} -> params
         :error -> to.init(schema: rewrite.schema, field: target_column)
       end
@@ -831,20 +831,6 @@ defmodule Encryptor.Ecto.Migrator do
   defp resolver(module) when is_atom(module), do: module
 
   # -- the schema's own declaration -------------------------------------------
-
-  # ADR-0002's Amendment of 2026-12-10, rule 1: a side's params are the schema
-  # field's own frozen params when the schema declares that column with the
-  # module the plan names for the side. A pin written at the field lives only
-  # there - Ecto freezes it into these params when the field is declared - so
-  # this is the one read that sees it. `:error` is rule 2's fallback: the
-  # schema declares the column with another module, or not at all.
-  @spec declared_params(module(), atom(), module()) :: {:ok, term()} | :error
-  defp declared_params(schema, column, module) do
-    case schema.__schema__(:type, column) do
-      {:parameterized, {^module, params}} -> {:ok, params}
-      _other -> :error
-    end
-  end
 
   # Whether the schema declares the column with `module` at all, for the
   # warning below: a plain `Ecto.Type` is declared by its bare module name,
