@@ -1038,6 +1038,12 @@ field :secret, MyApp.Encrypted.Binary, source: :secret_encrypted, column: "secre
 Without `column:` the declared context would be derived from the field name,
 `"secret"`, and every row would be refused. The same pin keeps a later physical
 rename of the column readable.
+A later pass honours it too: when the schema declares the field with the
+plan's `to:` module, the migrator takes that field's own declaration, pin
+included, so the pass writes under the pinned name and `verify/2` judges by
+it. A field the schema declares with another module is rewritten under the
+`to:` module's own declaration, and a `mode: :write` pass logs one warning
+line for it at its start.
 
 **Expected:** the suite is green and the deploy is ordinary.
 

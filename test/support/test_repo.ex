@@ -71,7 +71,10 @@ defmodule Encryptor.Ecto.TestRepo do
     # The two guides' tables and columns, renamed to the domain-free names the
     # guides use. A migration of its own so a database that already recorded
     # versions 12 and 14 is renamed in place.
-    {17, Encryptor.Ecto.TestMigrationGuideNames}
+    {17, Encryptor.Ecto.TestMigrationGuideNames},
+    # A library's patrons, for the migrator over a field pinned where it is
+    # declared.
+    {18, Encryptor.Ecto.TestMigrationFieldPins}
   ]
 
   @doc """

@@ -11,6 +11,7 @@ for vault <- [
       Encryptor.Ecto.TestVaults.Strict,
       Encryptor.Ecto.TestVaults.Unsalted,
       Encryptor.Ecto.TestVaults.OtherDeployment,
+      Encryptor.Ecto.TestFieldPins.Vault,
       # The wrapped-key store's own pair. Neither `init/1` touches a database -
       # the store-backed provider resolves configuration and nothing else at
       # start - so both start on this arm too, and the tests that read rows
