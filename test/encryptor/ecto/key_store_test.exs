@@ -167,6 +167,30 @@ defmodule Encryptor.Ecto.KeyStoreTest do
 
       assert {:error, {:missing_config, [:provider, :project]}} = KeyStore.init(opts)
     end
+
+    # `encryptor` 0.10.0's `unwrap_cache:` is the provider's own option, so a
+    # malformed one is refused at start in the provider's term, the same way.
+    #
+    # sabotage: dropped `:unwrap_cache` from the options `gcp_kms_opts/2`
+    # hands `GcpKms.init/1`; the malformed option started and the assertion
+    # went red on `{:ok, _}`.
+    test "refuses a malformed unwrap_cache at start, in the provider's term" do
+      for bad <- [[name: "x"], [clock: fn -> 0 end], [name: Cache, max_age: 60], :yes] do
+        opts = TestKeyStore.provider_opts(gcp_kms: TestGcpKms.opts() ++ [unwrap_cache: bad])
+
+        assert {:error, {:invalid_config, :provider, :unwrap_cache}} = KeyStore.init(opts)
+      end
+    end
+
+    # sabotage: dropped `:unwrap_cache` from the options `gcp_kms_opts/2`
+    # resolves; the state's `:gcp_kms` held no `:unwrap_cache` and the second
+    # assertion went red on `nil`.
+    test "resolves a well-formed unwrap_cache with the rest of the client's options" do
+      opts = TestKeyStore.provider_opts(gcp_kms: TestGcpKms.cached_opts(Cache))
+
+      assert {:ok, state} = KeyStore.init(opts)
+      assert state.gcp_kms[:unwrap_cache] == [name: Cache]
+    end
   end
 
   # ADR-0005 Amendment B: `:root_vault` is required only when `:gcp_kms` is
