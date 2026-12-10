@@ -575,8 +575,10 @@ defmodule Encryptor.Ecto.Migration do
 
   # The `legacy:` module a vault-backed type's frozen params name, or `nil`
   # where the declaration named none. Called only after `Source.vault_backed?/2`
-  # answered `true`, so `init/1` exists and returns the frozen map, `:legacy`
-  # among its keys. That answer came from a first call, and `init/1` is the
+  # answered `true`, so the frozen map exists, `:legacy` among its keys. The
+  # map is read the way that answer read it (ADR-0002's Amendment of
+  # 2026-12-10): the schema field's own params when the schema declares the
+  # field with `from:`, and a second `init/1` call otherwise. `init/1` is the
   # host's own code: a second call that raises or answers something else is
   # refused here as a located `CompileError` naming the field, not left to
   # surface as a bare exception from the compiler.
@@ -596,7 +598,13 @@ defmodule Encryptor.Ecto.Migration do
 
   @spec second_init(module(), Source.field_opts()) :: {:ok, term()} | {:raised, Exception.t()}
   defp second_init(from, source_opts) do
-    {:ok, from.init(schema: source_opts[:schema], field: source_opts[:field])}
+    schema = source_opts[:schema]
+    field = source_opts[:field]
+
+    case Source.declared_params(schema, field, from) do
+      {:ok, params} -> {:ok, params}
+      :error -> {:ok, from.init(schema: schema, field: field)}
+    end
   rescue
     exception -> {:raised, exception}
   end

@@ -724,6 +724,30 @@ defmodule Encryptor.Ecto.MigrationTest do
       refute message =~ "failed with"
     end
 
+    # sabotage: second_init/2 went back to init/1 alone - init/1 without :label raised, the plan was refused.
+    test "a silent from: the schema declares is read through the declared field" do
+      compiled =
+        try do
+          {:ok,
+           compile_rewrite(
+             """
+                 scope :none
+                 field :email_encrypted,
+                   from: Encryptor.Ecto.TestFieldPins.EmailLabelled,
+                   to: Encryptor.Ecto.TestFieldPins.Email
+             """,
+             "Encryptor.Ecto.TestFieldPins.PatronLabelled"
+           )}
+        rescue
+          error in CompileError -> {:refused, Exception.message(error)}
+        end
+
+      assert {:ok, [{plan, _bytecode}]} = compiled
+      %Plan{rewrites: [rewrite]} = plan.__plan__()
+      {:email_encrypted, spec} = List.keyfind(rewrite.fields, :email_encrypted, 0)
+      assert spec[:source_authenticated] == true
+    end
+
     # Sabotage: made the `legacy:` refusal fire for a declared `false` too - a
     # reverse plan that answered the question still did not compile.
     test "a from: that declares legacy: compiles once the field declares" do
