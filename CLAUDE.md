@@ -174,8 +174,11 @@ ADR-0003 (the blind index) and ADR-0004 (migration from a prior scheme) are
 all accepted, several of them with acceptance amendments that are part of
 the decision - read the amendments, not only the decisions. An ADR that is
 still `Status: proposed` has an open contract: do not encode a guess about
-it in code, and stop and report if a bead needs an answer that no accepted
-ADR gives.
+it in code. Until a record - or an amendment - is accepted, its contract is
+closed to guesses: code may implement a PROPOSED record or amendment when a
+campaign's consent names it, citing the record section by anchor, and it
+stops and reports when a bead needs an answer that no record, proposed or
+accepted, gives. A cryptographic decision is never implemented at proposed.
 
 Cryptographic decisions are ADR decisions here, always. A blind-index
 construction, an encryption-context field, a ciphertext layout, or an
