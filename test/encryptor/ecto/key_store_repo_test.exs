@@ -20,9 +20,11 @@ defmodule Encryptor.Ecto.KeyStoreRepoTest do
   alias Encryptor.Ecto.TestKeyStore
   alias Encryptor.Ecto.TestMigrationWrappedKeys03Row
   alias Encryptor.Ecto.TestMigrationWrappedKeysPrefix
+  alias Encryptor.Envelope.WrappedKey
   alias Encryptor.Error
   alias Encryptor.Message
   alias Encryptor.Provider.GcpKms
+  alias Encryptor.Provider.GcpKms.UnwrapCache
 
   @context %{"table" => "cards", "column" => "pan"}
 
@@ -524,6 +526,233 @@ defmodule Encryptor.Ecto.KeyStoreRepoTest do
 
       assert {:error, {:invalid_key_descriptor, :missing_key_id}} =
                KeyStore.decryption_keys(TestGcpKms.state(), "merchant_7f3")
+    end
+  end
+
+  describe "a gcp_kms_ciphertext row, with the provider's unwrap cache" do
+    # `encryptor` 0.10.0's `Encryptor.Provider.GcpKms` takes an
+    # `unwrap_cache:` option naming a cache process the host starts. The key
+    # store hands its `:gcp_kms` list to the provider as it stands, less the
+    # two options it supplies, so the option reaches the provider on every
+    # row with nothing in this package naming it. These tests pin that
+    # pass-through and the key store's own read beside it: the table is still
+    # read on every call, so a row the table no longer answers is never served
+    # from the cache.
+    #
+    # The cache runs with no timer sweep and a clock fixed at zero, for the
+    # provider and the owner alike, so no entry expires inside a test and
+    # nothing here reads a real clock. `TestGcpKms.CountingHttp` counts the
+    # `Decrypt` calls that reach the fake service from this process. Each
+    # test names a cache of its own.
+    setup do
+      cache = Module.concat(__MODULE__, "Cache#{System.unique_integer([:positive])}")
+
+      start_supervised!(
+        {UnwrapCache,
+         name: cache, max_age: 60, max_entries: 16, clock: fn -> 0 end, sweep_interval: :infinity}
+      )
+
+      %{cache: cache, state: TestGcpKms.cached_state(cache, clock: fn -> 0 end)}
+    end
+
+    # sabotage: dropped `:unwrap_cache` from the options `unwrap_row/4` hands
+    # `GcpKms.init/1`; the second read made a `Decrypt` and `decrypts()` was 2.
+    # sabotage: answered a scope's rows from a per-process memo after its
+    # first read; the key table was queried once and the count went red.
+    test "the option reaches the provider: two reads make one Decrypt, and two table reads",
+         %{cache: cache, state: state} do
+      TestGcpKms.provision!("scope-42")
+      queries = TestGcpKms.count_key_table_queries()
+
+      assert {:ok, [first]} = KeyStore.decryption_keys(state, "scope-42")
+      assert {:ok, [second]} = KeyStore.decryption_keys(state, "scope-42")
+
+      assert digest(first) == digest(second)
+      assert TestGcpKms.decrypts() == 1
+      assert queries.() == 2
+      assert UnwrapCache.size(cache) == 1
+    end
+
+    # sabotage: answered a scope's rows from a per-process memo after its
+    # first read; the deleted row's key was served and the first assertion
+    # went red on `{:ok, [_]}`.
+    test "a row deleted from the table is unknown_key, while the cache still holds its entry",
+         %{cache: cache, state: state} do
+      TestGcpKms.provision!("scope-42")
+      {:ok, ref} = scope_ref("scope-42")
+
+      assert {:ok, [_descriptor]} = KeyStore.decryption_keys(state, "scope-42")
+      assert TestGcpKms.decrypts() == 1
+
+      {1, _rows} =
+        TestRepo.delete_all(from(k in TestGcpKms.table(), where: k.scope_ref == ^ref))
+
+      assert {:error, {:unknown_key, "scope-42"}} = KeyStore.decryption_keys(state, "scope-42")
+      assert {:error, {:unknown_key, "scope-42"}} = KeyStore.encryption_key(state, "scope-42")
+      assert TestGcpKms.decrypts() == 1
+      assert UnwrapCache.size(cache) == 1
+    end
+
+    # The cache key carries a digest of the row's wrapped bytes, so a row
+    # re-wrapped in place is a new entry and is unwrapped again.
+    #
+    # sabotage: in a scratch copy of the provider's `cache_key/2`, put a
+    # constant where the wrapped bytes' digest goes; the re-wrapped row was a
+    # hit and `decrypts()` stayed 1.
+    test "a row re-wrapped in place is unwrapped again, to the same key",
+         %{cache: cache, state: state} do
+      provisioned = TestGcpKms.provision!("scope-42")
+      {:ok, ref} = scope_ref("scope-42")
+
+      assert {:ok, [before]} = KeyStore.decryption_keys(state, "scope-42")
+      rewrapped = TestGcpKms.rewrap!(provisioned.key_id, before.material)
+      refute rewrapped == provisioned.wrapped
+
+      {1, _rows} =
+        TestRepo.update_all(from(k in TestGcpKms.table(), where: k.scope_ref == ^ref),
+          set: [wrapped: rewrapped]
+        )
+
+      assert {:ok, [later]} = KeyStore.decryption_keys(state, "scope-42")
+      assert TestGcpKms.decrypts() == 2
+      assert digest(later) == digest(before)
+      assert UnwrapCache.size(cache) == 2
+    end
+
+    # sabotage: relabelled the delegate's failure in `unwrap_row/4`'s GCP
+    # clause to `{:invalid_key_descriptor, :unwrap_failed}`; the first
+    # assertion went red on that term.
+    test "a provider refusal is returned unrelabelled, and nothing is cached",
+         %{cache: cache, state: state} do
+      TestGcpKms.provision!("scope-42")
+      TestGcpKms.not_found(true)
+
+      assert {:error, {:invalid_key_descriptor, {:kms_refused, 404}}} =
+               KeyStore.decryption_keys(state, "scope-42")
+
+      assert {:error, {:invalid_key_descriptor, {:kms_refused, 404}}} =
+               KeyStore.encryption_key(state, "scope-42")
+
+      assert TestGcpKms.decrypts() == 2
+      assert UnwrapCache.size(cache) == 0
+    end
+
+    # sabotage: dropped `:unwrap_cache` from the options `unwrap_row/4` hands
+    # `GcpKms.init/1`; the warm read made a second `Decrypt`.
+    test "a scope reads its own key warm, with no further Decrypt", %{state: state} do
+      TestGcpKms.provision!("scope-42")
+
+      assert {:ok, [warm]} = KeyStore.decryption_keys(state, "scope-42")
+      assert {:ok, [again]} = KeyStore.decryption_keys(state, "scope-42")
+
+      assert digest(again) == digest(warm)
+      assert TestGcpKms.decrypts() == 1
+    end
+
+    # A wrapping filed under another scope's reference carries that scope's
+    # reference into the cache key and into the additional authenticated
+    # data, so it is a miss, and Cloud KMS refuses it by its binding.
+    #
+    # sabotage: in a scratch copy of the provider's `cache_key/2`, put a
+    # constant where the row's `scope_ref` goes; the moved row was a hit, the
+    # read answered `{:ok, [_]}` and the first assertion went red.
+    test "a wrapping moved under another scope's reference is refused, never served warm",
+         %{cache: cache, state: state} do
+      provisioned = TestGcpKms.provision!("scope-42")
+      {:ok, theirs} = scope_ref("scope-43")
+
+      assert {:ok, [_warm]} = KeyStore.decryption_keys(state, "scope-42")
+      hits = TestGcpKms.count_hits(cache)
+
+      TestKeyStore.insert!(
+        %WrappedKey{
+          scope_ref: theirs,
+          version: provisioned.version,
+          namespace: provisioned.namespace,
+          name: "s/#{theirs}/v#{provisioned.version}",
+          bits: provisioned.bits,
+          wrapped: provisioned.wrapped
+        },
+        wrapping_shape: "gcp_kms_ciphertext",
+        key_id: provisioned.key_id
+      )
+
+      assert {:error, {:invalid_key_descriptor, {:kms_refused, 400}}} =
+               KeyStore.decryption_keys(state, "scope-43")
+
+      assert TestGcpKms.decrypts() == 2
+      assert hits.() == 0
+      assert UnwrapCache.size(cache) == 1
+    end
+
+    # sabotage: dropped `:unwrap_cache` from the options `unwrap_row/4` hands
+    # `GcpKms.init/1`; each scope's second read made a `Decrypt` and the
+    # count read 4.
+    test "a warm scope never answers for another", %{cache: cache, state: state} do
+      TestGcpKms.provision!("scope-42")
+      TestGcpKms.provision!("scope-43")
+
+      assert {:ok, [ours]} = KeyStore.decryption_keys(state, "scope-42")
+      assert {:ok, [theirs]} = KeyStore.decryption_keys(state, "scope-43")
+      assert TestGcpKms.decrypts() == 2
+      refute digest(theirs) == digest(ours)
+
+      assert {:ok, [ours_again]} = KeyStore.decryption_keys(state, "scope-42")
+      assert {:ok, [theirs_again]} = KeyStore.decryption_keys(state, "scope-43")
+      assert TestGcpKms.decrypts() == 2
+      assert digest(ours_again) == digest(ours)
+      assert digest(theirs_again) == digest(theirs)
+      assert UnwrapCache.size(cache) == 2
+    end
+
+    # The option set and no process under the name: the provider bypasses the
+    # cache and calls `Decrypt` as it does without the option.
+    #
+    # sabotage: in a scratch copy of the provider's `unwrap/3`, answered a
+    # `:bypass` with `{:error, {:key_unavailable, selector}}`; the first read
+    # went red on that term.
+    test "with the cache process not running, every read makes its own Decrypt" do
+      state = TestGcpKms.cached_state(Module.concat(__MODULE__, "NotStarted"))
+      TestGcpKms.provision!("scope-42")
+
+      assert {:ok, [first]} = KeyStore.decryption_keys(state, "scope-42")
+      assert {:ok, [second]} = KeyStore.decryption_keys(state, "scope-42")
+      assert digest(first) == digest(second)
+      assert TestGcpKms.decrypts() == 2
+    end
+
+    # sabotage: dropped `:unwrap_cache` from the options `unwrap_row/4` hands
+    # `GcpKms.init/1`; the write's key cost a second `Decrypt`.
+    test "the write side shares the read side's entry", %{state: state} do
+      TestGcpKms.provision!("scope-42")
+
+      assert {:ok, [read]} = KeyStore.decryption_keys(state, "scope-42")
+      assert {:ok, write} = KeyStore.encryption_key(state, "scope-42")
+      assert digest(write) == digest(read)
+      assert TestGcpKms.decrypts() == 1
+    end
+
+    # `shred/3` is unchanged: it deletes the rows, and the key store reads
+    # the table before the provider, so the shredded scope is refused at once
+    # on a warm cache. Clearing the entry is the provider's clear, and it
+    # changes residency only. The shred goes through the GCP scoped vault the
+    # suite starts, and its delete is the one this store reads.
+    #
+    # sabotage: answered a scope's rows from a per-process memo after its
+    # first read; the shredded scope's key was served and the read went red on
+    # `{:ok, [_]}`.
+    test "after a whole-scope shred, a warm scope is refused at once with no Decrypt",
+         %{cache: cache, state: state} do
+      TestGcpKms.provision!("scope-42")
+
+      assert {:ok, [_warm]} = KeyStore.decryption_keys(state, "scope-42")
+
+      assert {:ok, %KeyStore.Shred{versions: [1], remaining: []}} =
+               KeyStore.shred(TestGcpKms.Scope, "scope-42", version: :all, drain: :skip)
+
+      assert {:error, {:unknown_key, "scope-42"}} = KeyStore.decryption_keys(state, "scope-42")
+      assert TestGcpKms.decrypts() == 1
+      assert UnwrapCache.size(cache) == 1
     end
   end
 

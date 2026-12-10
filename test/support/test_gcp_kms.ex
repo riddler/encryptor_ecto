@@ -23,6 +23,7 @@ defmodule Encryptor.Ecto.TestGcpKms do
 
   alias Encryptor.Ecto.KeyStore
   alias Encryptor.Ecto.TestKeyStore
+  alias Encryptor.Ecto.TestRepo
   alias Encryptor.Envelope.WrappedKey
   alias Encryptor.Provider.GcpKms
 
@@ -117,6 +118,114 @@ defmodule Encryptor.Ecto.TestGcpKms do
   @spec table() :: String.t()
   def table, do: KeyStore.default_table()
 
+  @doc """
+  The `:gcp_kms` options of a host that names the provider's unwrap cache.
+
+  The client is `CountingHttp`, so a test can ask `decrypts/0` how many
+  `Decrypt` calls reached the fake service from the calling process.
+  """
+  @spec cached_opts(atom(), keyword()) :: keyword()
+  def cached_opts(cache, cache_opts \\ []) do
+    Keyword.merge(opts(),
+      http_client: __MODULE__.CountingHttp,
+      unwrap_cache: [{:name, cache} | cache_opts]
+    )
+  end
+
+  @doc "Key store state whose GCP client names the unwrap cache `cache`."
+  @spec cached_state(atom(), keyword()) :: term()
+  def cached_state(cache, cache_opts \\ []),
+    do: TestKeyStore.state(gcp_kms: cached_opts(cache, cache_opts))
+
+  @doc "How many `Decrypt` calls `CountingHttp` has passed on for the calling process."
+  @spec decrypts() :: non_neg_integer()
+  def decrypts, do: Process.get({__MODULE__, :decrypts}, 0)
+
+  @doc """
+  Makes `CountingHttp` answer every `Decrypt` from the calling process with
+  the `404` Cloud KMS gives for a key or version that is not there, or puts
+  the fake service back.
+  """
+  @spec not_found(boolean()) :: :ok
+  def not_found(missing?) do
+    Process.put({__MODULE__, :not_found}, missing?)
+    :ok
+  end
+
+  @doc """
+  A second wrapping of the key the last counted `Decrypt` answered.
+
+  The fake service encrypts under a fresh random IV, so wrapping the same
+  key material again under the same `CryptoKey` and the same additional
+  authenticated data gives different bytes that unwrap to the same key: what
+  a re-wrap in place leaves in the row.
+  """
+  @spec rewrap!(String.t(), binary()) :: binary()
+  def rewrap!(key_id, material) do
+    aad = Process.get({__MODULE__, :last_aad}) || raise("no Decrypt counted yet")
+    url = "https://cloudkms.googleapis.com/v1/cryptoKeys/#{key_id}:encrypt"
+
+    body =
+      JSON.encode!(%{
+        "plaintext" => Base.encode64(material),
+        "additionalAuthenticatedData" => aad
+      })
+
+    {:ok, %{status: 200, body: answer}} = __MODULE__.Http.request(:post, url, [], body, [])
+
+    answer |> JSON.decode!() |> Map.fetch!("ciphertext") |> Base.decode64!()
+  end
+
+  @doc """
+  Counts this process's queries against the default key table, from the call
+  on, through the test repo's own `:query` telemetry event. Answers a
+  function that returns the count so far.
+  """
+  @spec count_key_table_queries() :: (-> non_neg_integer())
+  def count_key_table_queries do
+    event = TestRepo.config()[:telemetry_prefix] ++ [:query]
+    count(event, fn metadata -> metadata.source == table() end)
+  end
+
+  @doc """
+  Counts this process's `[:encryptor, :unwrap_cache, :hit]` events on
+  `cache`, from the call on. Answers a function that returns the count so far.
+  """
+  @spec count_hits(atom()) :: (-> non_neg_integer())
+  def count_hits(cache) do
+    count([:encryptor, :unwrap_cache, :hit], fn metadata -> metadata.cache == cache end)
+  end
+
+  # A handler runs in the emitting process, so comparing it with the process
+  # that attached the handler keeps an async neighbour's events out of the
+  # count (`Encryptor.Ecto.TestTelemetry` explains why the id alone does not).
+  defp count(event, keep?) do
+    ref = make_ref()
+    id = {__MODULE__, ref}
+    :ok = :telemetry.attach(id, event, &__MODULE__.forward_count/4, {self(), ref, keep?})
+    ExUnit.Callbacks.on_exit(fn -> :telemetry.detach(id) end)
+
+    fn -> drain(ref, 0) end
+  end
+
+  @doc false
+  # A named function rather than a closure: `:telemetry` logs an advisory on
+  # every local-function handler.
+  @spec forward_count(:telemetry.event_name(), map(), map(), {pid(), reference(), function()}) ::
+          :ok
+  def forward_count(_event, _measurements, metadata, {owner, ref, keep?}) do
+    if self() == owner and keep?.(metadata), do: send(owner, {ref, :counted})
+    :ok
+  end
+
+  defp drain(ref, counted) do
+    receive do
+      {^ref, :counted} -> drain(ref, counted + 1)
+    after
+      0 -> counted
+    end
+  end
+
   defmodule Token do
     @moduledoc "A token server with Goth's return shape and nothing behind it."
 
@@ -205,6 +314,39 @@ defmodule Encryptor.Ecto.TestGcpKms do
     defp key(key_id), do: :crypto.hash(:sha256, ["test-kms/", key_id])
 
     defp ok(map), do: {:ok, %{status: 200, body: JSON.encode!(map)}}
+  end
+
+  defmodule CountingHttp do
+    @moduledoc """
+    `Http`, counting the `Decrypt` calls that reach it.
+
+    Every request goes on to `Http` unchanged, except that a `Decrypt` adds
+    one to the calling process's count (`Encryptor.Ecto.TestGcpKms.decrypts/0`)
+    and keeps the additional authenticated data it carried, for
+    `Encryptor.Ecto.TestGcpKms.rewrap!/2`. With
+    `Encryptor.Ecto.TestGcpKms.not_found/1` set, a `Decrypt` is counted and
+    answered `404`.
+    """
+
+    alias Encryptor.Ecto.TestGcpKms
+
+    @doc "The `request/5` contract `Encryptor.Provider.GcpKms` documents."
+    @spec request(atom(), String.t(), list(), binary(), keyword()) ::
+            {:ok, %{status: non_neg_integer(), body: binary()}} | {:error, term()}
+    def request(:post, url, headers, body, opts) do
+      if String.ends_with?(url, ":decrypt") do
+        Process.put({TestGcpKms, :decrypts}, TestGcpKms.decrypts() + 1)
+
+        Process.put(
+          {TestGcpKms, :last_aad},
+          Map.fetch!(JSON.decode!(body), "additionalAuthenticatedData")
+        )
+      end
+
+      if String.ends_with?(url, ":decrypt") and Process.get({TestGcpKms, :not_found}, false),
+        do: {:ok, %{status: 404, body: ~s({"error":{"status":"NOT_FOUND"}})}},
+        else: TestGcpKms.Http.request(:post, url, headers, body, opts)
+    end
   end
 
   defmodule Scope do

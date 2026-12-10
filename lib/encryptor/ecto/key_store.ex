@@ -109,6 +109,33 @@ defmodule Encryptor.Ecto.KeyStore do
   the vault's boot rather than its first GCP read. The decision is this
   package's ADR-0005, "Amendment A (2026-09-24)".
 
+  ### `:gcp_kms` can name the provider's unwrap cache
+
+  From `encryptor` 0.10.0 (its ADR-0012), `Encryptor.Provider.GcpKms` takes
+  an `:unwrap_cache` option naming a bounded, per-node cache of unwrapped
+  scope keys, `Encryptor.Provider.GcpKms.UnwrapCache`, a process the host
+  starts ahead of the vault. It is the provider's own option, so it goes
+  inside `:gcp_kms` and this store passes it on with the rest:
+
+      gcp_kms: [
+        project: "myapp-prod",
+        location: "us-east1",
+        key_ring: "encryptor-scope-keys",
+        http_client: MyApp.KmsHttp,
+        goth: MyApp.Goth,
+        unwrap_cache: [name: MyApp.UnwrapCache]
+      ]
+
+  A malformed one is refused at start in the provider's own term, as the
+  rest of `:gcp_kms` is. With it set, a second read of one scope key version
+  inside the cache's `max_age` makes no `Decrypt`; the table is still read
+  on every call, and the cache is consulted only for a row the table just
+  answered, so a deleted row is never served from it. Without it, nothing
+  here changes. Starting the process, its two bounds, what a key's residency
+  in node memory means and the crash-dump obligation a host takes on with it
+  are that module's documentation; the how-to guide "How to keep scope keys
+  in Google Cloud KMS through the key store" shows the supervision tree.
+
   ### `:root_vault` is required only when `:gcp_kms` is absent
 
   The root vault unwraps `"engine_message"` rows and nothing else. A table
@@ -181,9 +208,15 @@ defmodule Encryptor.Ecto.KeyStore do
   the same arrangement ADR-0002 decision 9 already makes for the migrator's
   checkpoint table.
 
-  It **adds no cache**. The scoped vault's materials cache already collapses
-  provider round trips to one per partition per `max_age`, and the provider
-  contract names a second unbounded cache as the thing not to add.
+  It **adds no cache**. It reads the table on every call, so a row the table
+  no longer answers is answered `{:unknown_key, selector}` at once. The
+  scoped vault's materials cache does not stand in for one: it sits in front
+  of the CMM, not in front of this provider, so it never collapses a call
+  here (`Encryptor.Provider`, "A provider may not add a second unbounded
+  cache"). The one cache on this path is `Encryptor.Provider.GcpKms`'s unwrap
+  cache, which a host turns on inside `:gcp_kms` ("`:gcp_kms` can name the
+  provider's unwrap cache" above). It saves a GCP row's `Decrypt` and never
+  the table read; nothing caches an engine-message row's unwrap.
 
   ## The table
 
@@ -607,6 +640,27 @@ defmodule Encryptor.Ecto.KeyStore do
   already past the provider's answer when the delete committed. A host that
   wants the entries gone from memory at once restarts its vaults after the
   shred.
+
+  ## The GCP provider's unwrap cache after a shred
+
+  This call does not touch `Encryptor.Provider.GcpKms`'s unwrap cache. A
+  store whose `:gcp_kms` names one can still hold the shredded versions'
+  unwrapped keys on each node after the delete commits, for up to the
+  cache's `max_age` plus its sweep interval, and `:drained_at` does not
+  bound that: it follows the vault's materials cache, not this one. That is
+  residency, not reachability. This store reads the table before the
+  provider is asked, so once the delete commits no read reaches those
+  entries, warm cache or not: after a whole-scope shred the scope answers
+  `{:unknown_key, selector}` at once, and after a one-version shred that
+  version is no longer among the rows the provider is handed.
+
+  A host that wants the keys out of node memory sooner then clears the
+  scope's entries with the provider's clear, passing the record's
+  `:scope_ref`: `Encryptor.Provider.GcpKms.UnwrapCache.clear_cluster/3` on
+  every connected node, or `Encryptor.Provider.GcpKms.UnwrapCache.clear/2`
+  on this one. `encryptor` gates neither: both are callable by any code on a
+  connected node, the answer is a count and a node list only, and who may
+  trigger a clear is the host's decision (that module's "The clear").
 
   ## Telemetry
 

@@ -145,6 +145,61 @@ resolve the key through the key store, which hands the GCP row to the
 provider for one `Decrypt`. Every resolution of a GCP row is one Cloud KMS
 round trip.
 
+## Optional: keep unwrapped keys in the provider's unwrap cache
+
+By default each read of a GCP row costs one Cloud KMS `Decrypt`. From
+`encryptor` 0.10.0 the provider can keep the keys it unwraps in a bounded,
+per-node cache, so a second read of one scope key version inside the
+cache's `max_age` makes no `Decrypt`. It is off unless you turn it on, in
+two places.
+
+**Start the cache** in your supervision tree, under a name you choose,
+ahead of the vault that reads through the key store:
+
+```elixir
+children = [
+  MyApp.Repo,
+  MyApp.Goth,
+  {Encryptor.Provider.GcpKms.UnwrapCache,
+   name: MyApp.UnwrapCache, max_age: 60, max_entries: 4_096},
+  MyApp.RootVault,
+  MyApp.ScopedVault
+]
+```
+
+Both bounds are required and have no default; the numbers above are an
+example's. `Encryptor.Provider.GcpKms.UnwrapCache` documents them, and what
+turning the cache on costs: an unwrapped scope key stays in each node's
+memory for up to `max_age` plus the sweep interval, and can appear in a
+crash dump, so a host that starts the cache keeps crash dumps off, or off
+retained storage.
+
+**Name it inside `:gcp_kms`**, beside the options from Step 3:
+
+```elixir
+gcp_kms: [
+  project: "myapp-prod",
+  location: "us-east1",
+  key_ring: "encryptor-scope-keys",
+  http_client: MyApp.KmsHttp,
+  goth: MyApp.Goth,
+  unwrap_cache: [name: MyApp.UnwrapCache]
+]
+```
+
+The key store passes it to the provider with the rest of `:gcp_kms`, and a
+malformed one is refused when the vault starts, as
+`{:invalid_config, :provider, :unwrap_cache}`. The key store still reads
+the table on every call and the cache is asked only about a row the table
+just answered, so a row you delete is refused at once, warm cache or not.
+If the cache process is not running, reads call `Decrypt` as they do
+without it.
+
+A hit does not ask Cloud KMS, so a destroyed key version whose row is still
+in the table keeps being served from a fresh entry until the entry passes
+`max_age` or is cleared (`Encryptor.Provider.GcpKms`, "The unwrap cache").
+Step 6's row delete is what refuses the scope at once.
+
 ## Step 6. Shred a scope
 
 A shred makes every value written under the scope's key unreadable,
@@ -232,7 +287,7 @@ delay, not as an undo you plan around.
 
 The middle row is a refusal, not an outage. Cloud KMS answers a `Decrypt`
 under a destroyed version with HTTP 400, and `Encryptor.Provider.GcpKms`, in
-`encryptor` 0.9.0 (the version this package pins), reports a 400 or a 404 as
+`encryptor` 0.10.0 (the version this package pins), reports a 400 or a 404 as
 `{:invalid_key_descriptor, {:kms_refused, status}}`: the permanent family,
 not the `{:key_unavailable, selector}` a caller retries. The key store
 returns the provider's answer unrelabelled, as ADR-0005 Amendment A5 sets
@@ -251,6 +306,30 @@ Amendment C) a warm cache does not serve a deleted version, so a vault sees
 the answers above on the very next call whether or not it caches, and with
 or without `drain: :skip`. The drain drops the entries' residency in memory.
 
+### The unwrap cache after a shred
+
+If you turned on the provider's unwrap cache, `shred/3` leaves it alone,
+and each node can still hold the shredded versions' unwrapped keys for up
+to the cache's `max_age` plus its sweep interval. That is residency, not
+reachability: the key store reads the table before the provider, so after
+the delete every read of the scope answers `{:unknown_key, selector}`, and
+no read reaches those entries.
+
+To drop the keys from memory at once, then clear the scope's entries with
+the provider's clear, passing the shred record's `scope_ref`:
+
+```elixir
+{:ok, %{cleared: _cleared, failed: failed}} =
+  Encryptor.Provider.GcpKms.UnwrapCache.clear_cluster(MyApp.UnwrapCache, shred.scope_ref)
+```
+
+`clear_cluster/3` clears this node and every connected one, and lists the
+nodes it did not reach under `failed`; an unreached node still drops the
+entries at `max_age`. `clear/2` clears this node alone. `encryptor` does not
+gate either: both are callable by any code on a connected node, the answer
+is a count and a node list only, and who may trigger a clear is yours to
+decide.
+
 ## When Cloud KMS refuses, or does not answer
 
 Two things about a GCP row are easy to miss until they happen: an IAM
@@ -258,7 +337,7 @@ denial reads as retryable, and an outage costs a wait per row.
 
 ### Which refusals are permanent
 
-`Encryptor.Provider.GcpKms`, in `encryptor` 0.9.0 (the version this package
+`Encryptor.Provider.GcpKms`, in `encryptor` 0.10.0 (the version this package
 pins), answers a failed `Decrypt` by its HTTP status (its moduledoc's
 "What a failed `Decrypt` answers"), and the key store returns that answer
 unrelabelled (ADR-0005 Amendment A5):
@@ -326,3 +405,9 @@ a newer one can be shredded with `shred/3`'s `version: n`.
 against a fake of the provider's HTTP seam: provision, write, read, destroy,
 restore, destroy again, delete the row with `shred/3`, and every answer in
 the table above.
+
+`test/encryptor/ecto/key_store_repo_test.exs`, under "a gcp_kms_ciphertext
+row, with the provider's unwrap cache", runs the optional section and the
+shred against the same fake, counting `Decrypt` calls: two reads make one,
+a deleted or shredded row is refused with none while the cache still holds
+its entry, and a row re-wrapped in place is unwrapped again.
