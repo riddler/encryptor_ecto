@@ -1692,3 +1692,153 @@ migrator recognises its own field types.
 
 Provenance: the flip, decided by the conductor under a standing consent,
 2026-10-12.
+
+## Amendment (2026-12-10): a side's params are the schema field's own when the field is declared with the module the plan names
+
+Status: proposed
+
+Decision 3 says the migrator calls the `from` type's `load/3` and the `to`
+type's `dump/3` "with params it constructs", and its third bullet says "the
+migrator constructs both sides' params itself". This amendment says which
+declaration those params are constructed from, as ruled by the operator,
+2026-12-10. The rest of decision 3 is unchanged: the pass works below the
+schema layer, supplies the scope per row, replaces the scope strategy with
+the plan's and drops the target's `:legacy` reader exactly as it does now.
+The decision text above is unchanged.
+
+### The defect
+
+A field may pin its declared table and column where it is declared, and a
+pin at the field wins over one at the type's `use`
+(`Encryptor.Ecto.Binary`'s private `declared_value/4` at `28ea8f8`). The
+pin lives only in the schema: Ecto freezes it into the field's params when
+the field is declared. The migrator does not read the schema's field. At
+`28ea8f8` it builds the target side's params by calling the `to:` module's
+`init/1` with the schema and the target column and nothing else
+(`Encryptor.Ecto.Migrator`'s private `target_params/3`), and the source
+side's the same way from the `from:` module (its private `source_params/3`,
+and `Encryptor.Ecto.Migrator.Source`'s private `init_params/2` for the
+plan's compile-time check). Those params carry the pins written at the
+`use` and drop the ones written at the field, so a pass over a field pinned
+at the field writes every row under the derived table and column.
+
+A row written under the derived pair is refused by a schema declaring the
+pinned pair with `Encryptor.Ecto.DecryptError` (the test "cannot read a
+row the derived pair wrote" in `test/encryptor/ecto/declared_context_repo_test.exs`
+at `28ea8f8`). The probe and `verify/2` build the same params
+(`Encryptor.Ecto.Migrator`'s private `target_header/3` reads its expected
+context from them), so they judge the wrong write complete. The blind-index
+side already reads the field's frozen params
+(`Encryptor.Ecto.BlindIndex.Declaration.field_params!/1`, called from the
+migrator's private `index/3`), so in a pass with `index:` over such a field
+the index is computed under the pinned pair and the ciphertext is written
+under the derived one.
+
+### The invariant
+
+**What a pass writes, the declaring schema can read.** No record stated
+this before; it is the property the defect breaks, and the rules below are
+what keep it.
+
+### The rules
+
+**1. A side's params are the schema field's own frozen params when that
+field is declared with the module the plan names for that side.** For the
+target side the field is the target column (`into:` when the field spec
+gives it, else the field), and the module is `to:`; for the source side the
+field is the source column and the module is `from:`. "Declared with the
+module" means the schema answers `{:parameterized, {module, params}}` for
+that field; `params` is then the side's params, pins at the field included.
+When those params are one of this package's own, the migrator then replaces
+the scope strategy with the plan's and, on the target side, drops the
+`:legacy` reader, as it does to the `init/1` params at `28ea8f8`
+(`target_params/3` and `source_params/3`).
+
+**2. Otherwise the fallback to `init/1` stays.** A side whose field the
+schema declares with another module, or does not declare, takes its params
+from the named module's own `init/1` with the schema and the field, as it
+does at `28ea8f8`. On the source side that is the case the two-declaration
+form of the amendment of 2026-09-13 is built on: a `from:` module holding an
+old declaration is, by construction, not the type the schema declares, and
+this amendment changes nothing for it.
+
+**3. A `mode: :write` pass prints one warning line per such target field at
+its start.** A pass whose target field is not declared with the plan's
+`to:` module still runs under the fallback, and at the start of a `mode:
+:write` pass it prints one warning line for each such field.
+
+**4. The same rule holds for a foreign parameterized type the schema
+declares.** When `to:` is an `Ecto.ParameterizedType` that is not one of
+this package's and the schema declares the target field with it, the side's
+params are that field's frozen params. They are still never rewritten by
+this package: no scope strategy is replaced and no key is dropped, as for a
+foreign type today.
+
+The field spec gains no option: `@field_options` stays closed, as the
+amendment of 2026-09-13 left it. Where each side's params come from is read
+from the schema the plan already names.
+
+### A worked example
+
+A library keeps each patron's email encrypted. The physical column is
+`email_encrypted` on the `patrons` table, and the field pins a declared
+pair that a later rename of either will not move:
+
+```elixir
+defmodule MyApp.Library.Patron do
+  use Ecto.Schema
+
+  schema "patrons" do
+    field :branch_id, :string
+    field :email_encrypted, MyApp.Encrypted.String, table: "patron", column: "email"
+  end
+end
+
+defmodule MyApp.Encryption.PatronEmail do
+  use Encryptor.Ecto.Migration, repo: MyApp.Repo
+
+  rewrite MyApp.Library.Patron do
+    scope_from :branch_id
+    field :email_encrypted, from: MyApp.Legacy.EncryptedString, to: MyApp.Encrypted.String
+  end
+end
+```
+
+Before this amendment the target side's params came from
+`MyApp.Encrypted.String.init(schema: MyApp.Library.Patron, field:
+:email_encrypted)`, whose declared pair is the derived `"patrons"` and
+`"email_encrypted"`. The pass wrote every row under that pair, `verify/2`
+reported the pass complete, and `MyApp.Repo.get!(MyApp.Library.Patron, id)`
+raised `Encryptor.Ecto.DecryptError` on each of those rows. Under rule 1 the
+schema declares `:email_encrypted` with `MyApp.Encrypted.String`, the plan's
+`to:`, so the target side's params are the field's own, the declared pair is
+`"patron"` and `"email"`, and the schema reads every row the pass writes.
+
+Had the schema still declared `:email_encrypted` with
+`MyApp.Legacy.EncryptedString` when the plan ran, rule 2 applies to the
+target side: its params come from `MyApp.Encrypted.String`'s own `init/1`,
+and a `mode: :write` pass prints one warning line for `:email_encrypted` at
+its start (rule 3).
+
+### The upgrade effect
+
+Rows an earlier pass wrote under the derived names stay as they are on
+disk. Once the code half has shipped, `verify/2` and the dry run judge them
+by the field's declared pair, so `verify/2` reports them as not in the
+target state rather than as complete. A new pass rewrites them when its
+`from:` side reads them. For the patron's field above, the rows were written
+under `"patrons"` and `"email_encrypted"`, which a declaration with the same
+`use` options and no pin at the field reads: that declaration, as a module of its
+own named `from:`, is the two-declaration form of the amendment of
+2026-09-13.
+
+### The code half
+
+This amendment merges at proposed, alone, before its code; the code follows
+it in its own change, with a `Fixed` changelog fragment, because a host
+could have noticed each effect above. Nothing in the decision text above
+changes, no other amendment changes, and no status word above flips. The
+decision is not cryptographic: no ciphertext shape, key derivation,
+algorithm or parameter changes; it corrects which declared value is used.
+
+Provenance: bead ece-9u1w (the record half); the code half is ece-mrkw.
