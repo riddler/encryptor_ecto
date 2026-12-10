@@ -99,6 +99,16 @@ defmodule Encryptor.Ecto.Migrator.SourceTest do
     end
   end
 
+  describe "vault_backed?/2" do
+    # sabotage: init_params/2 skipped its schema-declared branch - init/1 without :label raised, false.
+    test "a from: type is read through the field the schema declares it on" do
+      assert Source.vault_backed?(Encryptor.Ecto.TestFieldPins.EmailLabelled,
+               schema: Encryptor.Ecto.TestFieldPins.PatronLabelled,
+               field: :email_encrypted
+             )
+    end
+  end
+
   describe "load/3" do
     # Sabotage: `Map.merge(params, source_params)` reversed - the adapter keys
     # lost to a field key of the same name.

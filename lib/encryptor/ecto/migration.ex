@@ -90,6 +90,19 @@ defmodule Encryptor.Ecto.Migration do
   or context option. The rewrite is pinned in
   `test/encryptor/ecto/migrator_run_test.exs`.
 
+  ## Where each side's params come from
+
+  ADR-0002 decision 3 as amended 2026-12-10. When the schema declares a
+  side's column with the module the plan names for that side - the target
+  column with `to:`, the source column with `from:` - that side's params are
+  the field's own, so a `:table` or `:column` pinned where the field is
+  declared is honoured: the pass writes under it, `verify/2` judges by it,
+  and the schema reads what the pass wrote. Otherwise the side's params come
+  from the named module's own `init/1` with the schema and the column, which
+  is the `from:` side of the two-declaration form above. A `mode: :write`
+  pass logs one warning line for each field whose target column the schema
+  does not declare with `to:`.
+
   ## Adopting encryption on a plaintext column
 
   `into:` names a *different* target column, which is the backfill leg of the

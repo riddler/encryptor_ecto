@@ -46,6 +46,24 @@ defmodule Encryptor.Ecto.Migrator do
   `Encryptor.Ecto.Migrator.Pass` holds the per-row order and the reasoning
   behind it; this module decides what is visited and with what.
 
+  ## Where each side's params come from
+
+  ADR-0002 decision 3, as its Amendment of 2026-12-10 states it. A side whose
+  column the plan's schema declares with the module the plan names for that
+  side - `to:` for the target column, `from:` for the source column - takes
+  that field's own frozen params, so a `:table` or `:column` pinned where the
+  field is declared is what the pass writes under, what the probe and
+  `verify/2` judge by, and what the declaring schema reads. A side whose
+  column the schema declares with another module, or not at all, takes the
+  named module's own `init/1` with the schema and the column, as before: that
+  is the `from:` side of an in-place declaration edit, whose old declaration
+  is a module of its own. A `mode: :write` pass logs one warning line at its
+  start for each field whose target column the schema does not declare with
+  the plan's `to:` module, naming the schema and the column.
+
+  The rule is the same for a foreign `Ecto.ParameterizedType` the schema
+  declares: the pass hands it that field's params, untouched.
+
   ## There is no default mode
 
   Exactly one of `mode: :dry_run` or `mode: :write` (decision 7). A missing
@@ -198,6 +216,8 @@ defmodule Encryptor.Ecto.Migrator do
   alias Encryptor.Ecto.Migrator.RowScope
   alias Encryptor.Ecto.Migrator.Source
 
+  require Logger
+
   @typedoc "The mode a run performs. There is no default (decision 7)."
   @type mode :: :dry_run | :write
 
@@ -285,6 +305,7 @@ defmodule Encryptor.Ecto.Migrator do
     passes = passes!(plan_module, plan, options)
 
     :ok = preflight!(plan.repo, options)
+    :ok = warn_undeclared(passes, options)
 
     passes
     |> report(options)
@@ -577,10 +598,22 @@ defmodule Encryptor.Ecto.Migrator do
   # `nil` for everything that is not provably one of ours - the same answer,
   # for the same reason, as `Encryptor.Ecto.Migrator.Source.vault_backed?/2`
   # gives the plan at compile time, including for an `init/1` that raises.
+  #
+  # The params are the source column's own frozen params when the schema
+  # declares that column with `from:`, pins at the field included, and the
+  # `from:` module's own `init/1` otherwise (ADR-0002's Amendment of
+  # 2026-12-10, rules 1 and 2). The otherwise is the old declaration of an
+  # in-place edit, which is a module of its own the schema no longer names.
   @spec source_params(module(), Plan.rewrite(), atom()) :: map() | nil
   defp source_params(from, rewrite, column) do
-    if Code.ensure_loaded?(from) and function_exported?(from, :init, 1) do
-      ours_or_nil(from.init(schema: rewrite.schema, field: column), rewrite)
+    case declared_params(rewrite.schema, column, from) do
+      {:ok, params} ->
+        ours_or_nil(params, rewrite)
+
+      :error ->
+        if Code.ensure_loaded?(from) and function_exported?(from, :init, 1) do
+          ours_or_nil(from.init(schema: rewrite.schema, field: column), rewrite)
+        end
     end
   rescue
     _exception -> nil
@@ -627,10 +660,13 @@ defmodule Encryptor.Ecto.Migrator do
   # side's params come from the declaration that side names, so the two differ
   # exactly when the two declarations do. An in-place declaration edit is
   # therefore two declarations rather than one module named twice (decision 3
-  # as amended 2026-09-13). The scope is replaced by the plan's own strategy: a
-  # `scope_from` rewrite resolves per row through
-  # `Encryptor.Ecto.Migrator.RowScope`, never through the process scope the
-  # type would otherwise read.
+  # as amended 2026-09-13). Where the schema declares a side's column with the
+  # module the plan names for it, that declaration is the field's own, read
+  # from the schema with any pin written at the field (decision 3 as amended
+  # 2026-12-10); `target_params/3` and `source_params/3` take that step first.
+  # The scope is replaced by the plan's own strategy: a `scope_from` rewrite
+  # resolves per row through `Encryptor.Ecto.Migrator.RowScope`, never through
+  # the process scope the type would otherwise read.
   @spec target!(module(), Plan.rewrite(), atom()) :: {1 | 3, term()}
   defp target!(to, rewrite, target_column) do
     _loaded = Code.ensure_loaded(to)
@@ -648,9 +684,19 @@ defmodule Encryptor.Ecto.Migrator do
   # legacy row through the legacy reader - so every probe that takes the load
   # attempt (`verify/2` always does) would call an unmigrated row already in
   # the target state. The dump is unaffected: it has no legacy arm.
+  #
+  # The params are the target column's own frozen params when the schema
+  # declares that column with `to:`, and `to:`'s own `init/1` with the schema
+  # and the column otherwise (ADR-0002's Amendment of 2026-12-10, rules 1, 2
+  # and 4). A foreign parameterized `to:` the schema declares gets its params
+  # as the schema froze them and nothing here rewrites them.
   @spec target_params(module(), Plan.rewrite(), atom()) :: term()
   defp target_params(to, rewrite, target_column) do
-    params = to.init(schema: rewrite.schema, field: target_column)
+    params =
+      case declared_params(rewrite.schema, target_column, to) do
+        {:ok, params} -> params
+        :error -> to.init(schema: rewrite.schema, field: target_column)
+      end
 
     if ours?(params) do
       params
@@ -783,6 +829,51 @@ defmodule Encryptor.Ecto.Migrator do
   defp resolver({:column, _column}), do: RowScope
   defp resolver(:none), do: :none
   defp resolver(module) when is_atom(module), do: module
+
+  # -- the schema's own declaration -------------------------------------------
+
+  # ADR-0002's Amendment of 2026-12-10, rule 1: a side's params are the schema
+  # field's own frozen params when the schema declares that column with the
+  # module the plan names for the side. A pin written at the field lives only
+  # there - Ecto freezes it into these params when the field is declared - so
+  # this is the one read that sees it. `:error` is rule 2's fallback: the
+  # schema declares the column with another module, or not at all.
+  @spec declared_params(module(), atom(), module()) :: {:ok, term()} | :error
+  defp declared_params(schema, column, module) do
+    case schema.__schema__(:type, column) do
+      {:parameterized, {^module, params}} -> {:ok, params}
+      _other -> :error
+    end
+  end
+
+  # Whether the schema declares the column with `module` at all, for the
+  # warning below: a plain `Ecto.Type` is declared by its bare module name,
+  # and has no params to take.
+  @spec declared_with?(module(), atom(), module()) :: boolean()
+  defp declared_with?(schema, column, module) do
+    case schema.__schema__(:type, column) do
+      ^module -> true
+      {:parameterized, {^module, _params}} -> true
+      _other -> false
+    end
+  end
+
+  # The Amendment's rule 3 (ruled by the operator, 2026-12-10): a
+  # `mode: :write` pass keeps the fallback and logs one warning line, at its
+  # start, for each field whose target column the schema does not declare
+  # with the plan's `to:` module. The line names the schema and the column
+  # and nothing else - no scope, no key, no row. A dry run and `verify/2`
+  # write nothing, so they say nothing.
+  @spec warn_undeclared([Pass.t()], options()) :: :ok
+  defp warn_undeclared(passes, %{mode: :write}) do
+    for pass <- passes, not declared_with?(pass.schema, pass.target_column, pass.to) do
+      Logger.warning(undeclared_target_message(pass.schema, pass.target_column))
+    end
+
+    :ok
+  end
+
+  defp warn_undeclared(_passes, _options), do: :ok
 
   # -- the options ----------------------------------------------------------
 
@@ -1136,5 +1227,11 @@ defmodule Encryptor.Ecto.Migrator do
       "that module exports neither `load/3` nor `load/1` here. A plan that " <>
       "compiled cannot normally reach this: check that the module is in the " <>
       "release the pass is running from."
+  end
+
+  defp undeclared_target_message(schema, column) do
+    "Encryptor.Ecto.Migrator: #{inspect(schema)}.#{column} is not declared with " <>
+      "the plan's `to:` module, so this pass writes it under that module's own " <>
+      "declaration and a table or column pinned at the field is not used"
   end
 end

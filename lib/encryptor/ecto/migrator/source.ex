@@ -85,8 +85,11 @@ defmodule Encryptor.Ecto.Migrator.Source do
   What the migrator hands a source for one row.
 
   ADR-0002 decision 3: the migrator works below the schema layer and supplies
-  context explicitly, so the params are constructed per field rather than read
-  off a schema declaration.
+  context explicitly, so this map is constructed per field rather than read
+  off a schema declaration. For a `from:` that is one of this package's own
+  types, the resolution's params - merged over this map - are the declared
+  field's own where the schema declares the column with that module
+  (decision 3 as amended 2026-12-10).
   """
   @type params :: map()
 
@@ -193,15 +196,37 @@ defmodule Encryptor.Ecto.Migrator.Source do
   # failure: `Encryptor.Ecto.Binary.init/2` itself raises for a field whose
   # table or column cannot be resolved, and a plan is not the place to
   # discover that about a type it is only reading with.
+  #
+  # The params are the field's own frozen params when the plan's schema
+  # declares the field with `module`, and `module`'s own `init/1` with the
+  # schema and the field otherwise - the same first step
+  # `Encryptor.Ecto.Migrator` takes for the run-time params (ADR-0002's
+  # Amendment of 2026-12-10, rules 1 and 2), so this answer and the params a
+  # pass reads with come from the same declaration.
   @spec init_params(module(), field_opts()) :: term()
   defp init_params(module, field_opts) do
-    module.init(
-      schema: Keyword.get(field_opts, :schema),
-      field: Keyword.get(field_opts, :field)
-    )
+    schema = Keyword.get(field_opts, :schema)
+    field = Keyword.get(field_opts, :field)
+
+    case declared_params(schema, field, module) do
+      {:ok, params} -> params
+      :error -> module.init(schema: schema, field: field)
+    end
   rescue
     _exception -> nil
   end
+
+  @spec declared_params(module() | nil, atom() | nil, module()) :: {:ok, term()} | :error
+  defp declared_params(schema, field, module) when is_atom(schema) and is_atom(field) do
+    with true <- Code.ensure_loaded?(schema) and function_exported?(schema, :__schema__, 2),
+         {:parameterized, {^module, params}} <- schema.__schema__(:type, field) do
+      {:ok, params}
+    else
+      _other -> :error
+    end
+  end
+
+  defp declared_params(_schema, _field, _module), do: :error
 
   @our_params [:vault, :scope, :context, :table, :column, :legacy]
 

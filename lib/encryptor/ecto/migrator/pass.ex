@@ -998,9 +998,13 @@ defmodule Encryptor.Ecto.Migrator.Pass do
     Source.load(pass.from_source, value, source_params(pass, scope))
   end
 
-  # ADR-0002 decision 3: the migrator constructs the params it hands both
-  # sides, rather than reading them off a schema declaration. What a foreign
-  # arity-3 `from:` module makes of them is its own business; the identifying
+  # ADR-0002 decision 3: the migrator constructs this identifying map itself,
+  # per field, rather than reading it off a schema declaration; for a `from:`
+  # of this package's own, the resolution's params are merged over it
+  # (`Encryptor.Ecto.Migrator.Source.load/3`) and are the declared field's
+  # own where the schema declares the column with that module (decision 3 as
+  # amended 2026-12-10). What a foreign arity-3 `from:` module makes of them
+  # is its own business; the identifying
   # keys are here because a host's own legacy type may well need them, and the
   # scope is here because a per-scope legacy scheme could not read the row
   # without it.
