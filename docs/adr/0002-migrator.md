@@ -1695,7 +1695,7 @@ Provenance: the flip, decided by the conductor under a standing consent,
 
 ## Amendment (2026-12-10): a side's params are the schema field's own when the field is declared with the module the plan names
 
-Status: proposed
+Status: accepted (2026-12-10)
 
 Decision 3 says the migrator calls the `from` type's `load/3` and the `to`
 type's `dump/3` "with params it constructs", and its third bullet says "the
@@ -1842,3 +1842,74 @@ decision is not cryptographic: no ciphertext shape, key derivation,
 algorithm or parameter changes; it corrects which declared value is used.
 
 Provenance: bead ece-9u1w (the record half); the code half is ece-mrkw.
+
+## Note (2026-12-10): the amendment of 2026-12-10 on a side's params is accepted
+
+The Status line of the amendment above, "a side's params are the schema
+field's own when the field is declared with the module the plan names",
+now reads `accepted (2026-12-10)`. The record's own Status line and its
+index row, `accepted (2026-08-27, with amendments)`, do not change. The
+amendment's closing "no status word above flips" was true of it and stays
+true: the status word that flips is the amendment's own, and it flips here.
+Its line "This amendment merges at proposed, alone, before its code" says
+how it merged, in pull request 180; it stays as written, and this Note
+records the flip.
+
+Its code shipped in `encryptor_ecto` 0.11.0, published from CI on
+2026-12-10 by the release workflow on the tag push; its changelog's
+`[0.11.0]` section carries the `Fixed` entries the code half names. The
+code merged in pull request 182 (`3dd9790` and `a45428d` on `main`). Each
+claim was re-verified at the commit tagged `v0.11.0` (`e650165`):
+
+- The defect. At `28ea8f8`, `Encryptor.Ecto.Migrator`'s private
+  `target_params/3` and `source_params/3` called the named module's
+  `init/1` with the schema and the column alone, and
+  `Encryptor.Ecto.Migrator.Source`'s private `init_params/2` did the same
+  for the plan's check. A pin at the field still wins over one at the
+  type's `use` (`Encryptor.Ecto.Binary`'s private `declared_value/4`), the
+  test "cannot read a row the derived pair wrote" is present in
+  `test/encryptor/ecto/declared_context_repo_test.exs`, and the blind-index
+  side still reads the field's frozen params
+  (`Encryptor.Ecto.BlindIndex.Declaration.field_params!/1`, called from the
+  migrator's private `index/3`).
+- Rule 1. `Encryptor.Ecto.Migrator.Source.declared_params/3` answers
+  `{:ok, params}` exactly when the schema answers
+  `{:parameterized, {module, params}}` for the field, and `:error`
+  otherwise. The migrator's private `target_params/3` (with `into:` or the
+  field as the column, and `to:`) and `source_params/3` (with the source
+  column and `from:`) take that answer first; when the params are this
+  package's own, the scope strategy is replaced by the plan's and, on the
+  target side, `:legacy` is set to `nil`.
+- Rule 2. On `:error` both functions fall back to the named module's own
+  `init/1` with the schema and the column, as before.
+- Rule 3. `Encryptor.Ecto.Migrator.run/2` calls the private
+  `warn_undeclared/2` before the first pass runs; in `mode: :write` it logs
+  one warning line per pass whose target column the schema does not declare
+  with `to:`, and in any other mode it logs nothing. The pass still runs
+  under the fallback.
+- Rule 4. `target_params/3` returns a foreign parameterized type's declared
+  params untouched: the scope and `:legacy` are rewritten only when the
+  params are this package's own.
+- The field spec gains no option: `Encryptor.Ecto.Migration`'s
+  `@field_options` is the same list it was at `28ea8f8`.
+- The invariant and the upgrade effect. `Encryptor.Ecto.Migrator.verify/2`
+  and a dry run build their passes through the same private `pass!/5` as a
+  write, so all three read the same params; the migrator field-pins suite
+  pins the invariant ("writes every row so that the declaring schema loads
+  it"), the upgrade effect ("reports rows written under the derived names
+  as not in the target state", "are rewritten by a two-declaration pass and
+  then load through the schema"), rule 3 ("logs one warning line per such
+  field, before the first batch", "a dry run and a verification log no such
+  line") and rule 4 ("gets the schema's params, untouched").
+
+The commits after pull request 180 that touch the amendment's cited files
+change none of these. One moves a citation: the declared-params step the
+amendment describes inside `target_params/3`, `source_params/3` and
+`init_params/2` is now the one shared function
+`Encryptor.Ecto.Migrator.Source.declared_params/3`, which all three call,
+and the plan's compile-time `legacy:` check in `Encryptor.Ecto.Migration`
+reads it too. The behaviour each rule states holds at `e650165`; only the
+place the step is written changed.
+
+Provenance: the flip, taken by the conductor under the campaign grant ruled
+by the operator, 2026-12-10.
